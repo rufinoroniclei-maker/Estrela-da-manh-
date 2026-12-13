@@ -35,19 +35,20 @@ const char* bpfForGame(GameKind game) {
 
 QString stripColorCodes(const QString& name) {
     QString out = name;
-    static const QRegularExpression re(QStringLiteral("\\^[0-9]"));
+    static const QRegularExpression re(QStringLiteral("\\^[0-9:;]"));
     out.replace(re, QString());
     return out.trimmed();
 }
 
 bool isPlausibleNick(const QString& s) {
-    if (s.size() < 3 || s.size() > 18)
+    if (s.size() < 2 || s.size() > 20)
         return false;
 
     static const char* blocked[] = {
         "disconnect", "connect", "partystate", "memberjoin", "endlobby",
         "notpresent", "server", "client", "host", "steam", "error",
-        "true", "false", "lobby", "party", "timeout", "update", nullptr
+        "true", "false", "lobby", "party", "timeout", "update", "statusresponse",
+        "inforesponse", nullptr
     };
     const QString low = s.toLower();
     for (int i = 0; blocked[i]; ++i) {
@@ -64,14 +65,14 @@ bool isPlausibleNick(const QString& s) {
             ++letters;
         else if (u >= '0' && u <= '9')
             ++digits;
-        else if (u == '_' || u == '-' || u == '.' || u == ' ')
+        else if (u == '_' || u == '-' || u == '.' || u == ' ' || u == '[' || u == ']')
             ;
         else
             ++other;
     }
-    if (letters < 3 || other > 2)
+    if (letters < 2 || other > 2)
         return false;
-    if (digits >= letters && digits >= 4)
+    if (digits > letters + 2 && digits >= 4)
         return false;
 
     int hexLetters = 0;
@@ -94,7 +95,7 @@ std::optional<QString> readCStringAscii(const quint8* data, int len, int offset,
     if (end < len && data[end] != 0)
         return std::nullopt;
     const int n = end - offset;
-    if (n < 3)
+    if (n < 2)
         return std::nullopt;
     const QString s = stripColorCodes(QString::fromLatin1(reinterpret_cast<const char*>(data + offset), n));
     if (!isPlausibleNick(s))
@@ -137,7 +138,7 @@ QString ipFromBytes(const quint8* b) {
 }
 
 bool mw2saNickOk(const QString& s) {
-    if (s.size() < 2 || s.size() > 18)
+    if (s.size() < 2 || s.size() > 20)
         return false;
     int letters = 0;
     for (const QChar& c : s) {
@@ -146,7 +147,8 @@ bool mw2saNickOk(const QString& s) {
             return false;
         if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z'))
             ++letters;
-        else if ((u >= '0' && u <= '9') || u == '_' || u == '-' || u == '.' || u == ' ')
+        else if ((u >= '0' && u <= '9') || u == '_' || u == '-' || u == '.' || u == ' ' ||
+                 u == '[' || u == ']')
             ;
         else
             return false;
@@ -161,7 +163,7 @@ bool mw2saNickOk(const QString& s) {
 }
 
 bool looksLikeMemberAt(const quint8* p, int len, int pos) {
-    if (pos + 8 > len || p[pos] > 18)
+    if (pos + 8 > len || p[pos] > 20)
         return false;
     int o = pos + 4;
     const int start = o;
@@ -226,7 +228,7 @@ bool parseOnePartyPlayer(const quint8* p, int len, int& off, PartyPlayerInfo* ou
 }  // namespace
 
 bool parsePartystatePayload(const quint8* payload, int payloadLen, PartySnapshot* snap) {
-    if (!payload || payloadLen < 32 || !snap)
+    if (!payload || payloadLen < 24 || !snap)
         return false;
 
     int typeAt = -1;
@@ -257,7 +259,7 @@ bool parsePartystatePayload(const quint8* payload, int payloadLen, PartySnapshot
             int pos = body;
             int attempts = 0;
             int parsed = 0;
-            while (parsed < playerCount && pos + 40 < payloadLen && attempts < 256) {
+            while (parsed < playerCount && pos + 36 < payloadLen && attempts < 256) {
                 ++attempts;
                 PartyPlayerInfo pl;
                 const int before = pos;
@@ -277,7 +279,7 @@ bool parsePartystatePayload(const quint8* payload, int payloadLen, PartySnapshot
     }
 
     if (players.isEmpty()) {
-        for (int pos = 0; pos + 40 < payloadLen; ++pos) {
+        for (int pos = 0; pos + 36 < payloadLen; ++pos) {
             int p = pos;
             PartyPlayerInfo pl;
             if (parseOnePartyPlayer(payload, payloadLen, p, &pl)) {
@@ -322,10 +324,10 @@ QMap<QString, QString> extractPlayersByIp(const quint8* payload, int payloadLen)
 
 QStringList scanGamertagsInPayload(const quint8* payload, int payloadLen, int maxTags) {
     QStringList tags;
-    if (!payload || payloadLen < 8)
+    if (!payload || payloadLen < 6)
         return tags;
-    for (int i = 0; i + 4 < payloadLen && tags.size() < maxTags; ++i) {
-        if (auto s = readCStringAscii(payload, payloadLen, i)) {
+    for (int i = 0; i + 2 < payloadLen && tags.size() < maxTags; ++i) {
+        if (auto s = readCStringAscii(payload, payloadLen, i, 20)) {
             if (!tags.contains(*s))
                 tags.append(*s);
             i += s->size();
