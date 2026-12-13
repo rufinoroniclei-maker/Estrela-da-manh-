@@ -19,10 +19,12 @@ struct ResolvedGlobal {
 bool isRunningElevated();
 DWORD findProcessIdByName(const QString& processName);
 bool isProcess64Bit(DWORD pid);
+bool isValidUserAddress64(uintptr_t addr);
+bool isRegionWritable(HANDLE hProcess, uintptr_t addr, size_t span);
 
 bool readProcessPointer(DWORD pid, uintptr_t address, uintptr_t* out, bool is64);
 bool writeProcessUInt32(DWORD pid, uintptr_t address, quint32 value);
-bool applyDvarForceHost64(HANDLE hProcess, uintptr_t dvarPtr, quint32 value);
+bool applyDvarForceHost64(HANDLE hProcess, uintptr_t dvarPtr, quint32 value, quint32* confirmedValueOut = nullptr);
 
 QStringList scanProcessForNicks(DWORD pid);
 uintptr_t scanProcessReadable(DWORD pid, const std::vector<int>& pattern, uintptr_t* moduleBaseOut);
