@@ -101,6 +101,26 @@ bool isProcess64Bit(DWORD pid) {
     return false;
 }
 
+bool isValidUserAddress64(uintptr_t addr) {
+    return addr > 0x10000ULL && addr < 0x00007FFFFFFFFFFFULL;
+}
+
+bool isRegionWritable(HANDLE hProcess, uintptr_t addr, size_t span) {
+    if (!hProcess || !isValidUserAddress64(addr) || span == 0)
+        return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQueryEx(hProcess, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
+        return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD))
+        return false;
+    const DWORD rwMask = PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & rwMask) == 0)
+        return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t end = base + mbi.RegionSize;
+    return end >= addr && (end - addr) >= span;
+}
+
 bool readProcessPointer(DWORD pid, uintptr_t address, uintptr_t* out, bool is64) {
     if (!out)
         return false;
@@ -122,14 +142,15 @@ bool writeProcessUInt32(DWORD pid, uintptr_t address, quint32 value) {
     HANDLE h = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
     if (!h)
         return false;
-    const bool ok = writeValue(h, address, value);
+    const bool ok = isRegionWritable(h, address, sizeof(value)) && writeValue(h, address, value);
     CloseHandle(h);
     return ok;
 }
 
-bool applyDvarForceHost64(HANDLE hProcess, uintptr_t dvarPtr, quint32 value) {
-    if (!hProcess || dvarPtr <= 0x10000)
+bool applyDvarForceHost64(HANDLE hProcess, uintptr_t dvarPtr, quint32 value, quint32* confirmedValueOut) {
+    if (!hProcess || !isRegionWritable(hProcess, dvarPtr, 0x34))
         return false;
+
     const quint8 zeroFlags = 0;
     bool ok = writeValue(hProcess, dvarPtr + 0x5, zeroFlags);
     ok = writeValue(hProcess, dvarPtr + 0x10, value) && ok;
@@ -137,6 +158,16 @@ bool applyDvarForceHost64(HANDLE hProcess, uintptr_t dvarPtr, quint32 value) {
     writeValue(hProcess, dvarPtr + 0x20, value);
     writeValue(hProcess, dvarPtr + 0x28, value);
     writeValue(hProcess, dvarPtr + 0x30, value);
+
+    quint32 verifyVal = 0;
+    SIZE_T got = 0;
+    if (ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(dvarPtr + 0x10),
+                        &verifyVal, sizeof(verifyVal), &got) &&
+        got == sizeof(verifyVal)) {
+        if (confirmedValueOut)
+            *confirmedValueOut = verifyVal;
+        return ok && (verifyVal == value);
+    }
     return ok;
 }
 
@@ -170,7 +201,7 @@ QStringList scanProcessForNicks(DWORD pid) {
                 for (size_t i = 0; i + 4 < got; ++i) {
                     if (buf[i] < 0x41 || buf[i] > 0x7A)
                         continue;
-                    if (auto nick = readCStringAscii(buf.data(), static_cast<int>(got), static_cast<int>(i), 18)) {
+                    if (auto nick = readCStringAscii(buf.data(), static_cast<int>(got), static_cast<int>(i), 20)) {
                         if (!unique.contains(*nick)) {
                             unique.insert(*nick);
                             found.append(*nick);
