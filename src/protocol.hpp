@@ -1,4 +1,3 @@
-
 #pragma once
 
 #include <QList>
@@ -37,11 +36,11 @@ const char* bpfForGame(GameKind game);
 
 QString stripColorCodes(const QString& name);
 bool isPlausibleNick(const QString& s);
-std::optional<QString> readCStringAscii(const quint8* data, int len, int offset, int maxLen = 18);
+std::optional<QString> readCStringAscii(const quint8* data, int len, int offset, int maxLen = 20);
 
 bool parsePartystatePayload(const quint8* payload, int payloadLen, PartySnapshot* snap);
 QMap<QString, QString> extractPlayersByIp(const quint8* payload, int payloadLen);
-QStringList scanGamertagsInPayload(const quint8* payload, int payloadLen, int maxTags = 18);
+QStringList scanGamertagsInPayload(const quint8* payload, int payloadLen, int maxTags = 24);
 
 std::vector<int> parsePattern(const QString& patternText);
 bool matchPatternAt(const quint8* data, size_t len, const std::vector<int>& pattern);
