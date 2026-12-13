@@ -2,54 +2,51 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <tlhelp32.h>
-#include <psapi.h>
 #include <pcap.h>
 
+#include "memory.hpp"
+#include "protocol.hpp"
+
+#include <QAbstractItemView>
 #include <QApplication>
-#include <QMainWindow>
-#include <QWidget>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QPushButton>
+#include <QByteArray>
+#include <QCheckBox>
 #include <QComboBox>
-#include <QTableWidget>
+#include <QDateTime>
+#include <QFile>
+#include <QFileDialog>
+#include <QGroupBox>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
-#include <QFileDialog>
-#include <QFile>
-#include <QMessageBox>
-#include <QProcess>
-#include <QDateTime>
-#include <QMetaObject>
-#include <QPointer>
-#include <QSet>
+#include <QMainWindow>
 #include <QMap>
-#include <QTextStream>
-#include <QStringList>
-#include <QByteArray>
-#include <QGroupBox>
+#include <QMessageBox>
+#include <QMetaObject>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QProcess>
+#include <QPushButton>
+#include <QSet>
 #include <QSpinBox>
-#include <QAbstractItemView>
-#include <QCheckBox>
-#include <QRegularExpression>
+#include <QSplitter>
+#include <QStringList>
+#include <QTableWidget>
+#include <QTextStream>
 #include <QTimer>
+#include <QVBoxLayout>
+#include <QWidget>
+#include <QtEndian>
 
 #include <atomic>
-#include <thread>
 #include <cstdint>
-#include <vector>
-#include <cstring>
-#include <algorithm>
-#include <optional>
+#include <mutex>
+#include <thread>
 #include <utility>
-
-#pragma comment(lib, "psapi.lib")
+#include <vector>
 
 namespace {
-
-enum class GameKind : int { Unknown = 0, MW2 = 1, MW3 = 2 };
 
 struct EndpointStats {
     quint64 packetsIn = 0;
@@ -83,683 +80,26 @@ QString ipv4String(const u_char* p) {
     return QString::fromLatin1(buf);
 }
 
-QString quoteForNetsh(const QString& s) {
+QString sanitizeFirewallRuleName(const QString& s) {
     QString v = s;
     v.remove('"');
+    v.remove('\r');
+    v.remove('\n');
     return v;
 }
 
-// ---- Portas por jogo ----
-bool isMw2Port(quint16 p) {
-    return (p >= 28960 && p <= 29050) || (p >= 27014 && p <= 27016);
-}
-
-bool isMw3Port(quint16 p) {
-    return (p >= 3074 && p <= 3200) || (p >= 27014 && p <= 27036) ||
-           (p >= 30000 && p <= 30150);
-}
-
-bool isTargetPort(quint16 p, GameKind game) {
-    if (game == GameKind::MW2)
-        return isMw2Port(p) || (p >= 30000 && p <= 30150);
-    if (game == GameKind::MW3)
-        return isMw3Port(p);
-    return isMw2Port(p) || isMw3Port(p);
-}
-
-const char* bpfForGame(GameKind game) {
-    if (game == GameKind::MW2)
-        return "udp and (portrange 28960-29050 or portrange 27014-27016 or portrange 30000-30150)";
-    if (game == GameKind::MW3)
-        return "udp and (portrange 3074-3200 or portrange 27014-27036 or portrange 30000-30150)";
-    return "udp and (portrange 28960-29050 or portrange 3074-3200 or "
-           "portrange 27014-27036 or portrange 30000-30150)";
-}
-
-// ---- Processo ----
-DWORD findProcessId(const QString& processName) {
-    const QString name = processName.trimmed().toLower();
-    if (name.isEmpty())
-        return 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE)
-        return 0;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    DWORD pid = 0;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (QString::fromWCharArray(pe.szExeFile).toLower() == name) {
-                pid = pe.th32ProcessID;
-                break;
-            }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return pid;
-}
-
 GameKind detectGame(QString* processNameOut = nullptr) {
-    if (findProcessId(QStringLiteral("iw4mp.exe"))) {
+    if (findProcessIdByName(QStringLiteral("iw4mp.exe"))) {
         if (processNameOut)
             *processNameOut = QStringLiteral("iw4mp.exe");
         return GameKind::MW2;
     }
-    if (findProcessId(QStringLiteral("iw5mp.exe"))) {
+    if (findProcessIdByName(QStringLiteral("iw5mp.exe"))) {
         if (processNameOut)
             *processNameOut = QStringLiteral("iw5mp.exe");
         return GameKind::MW3;
     }
     return GameKind::Unknown;
-}
-
-bool isProcess64Bit(DWORD pid) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h)
-        return false;
-    BOOL wow64 = FALSE;
-    if (IsWow64Process(h, &wow64)) {
-        CloseHandle(h);
-        return !wow64;
-    }
-    CloseHandle(h);
-    return false;
-}
-
-bool writeProcessUInt32(DWORD pid, uintptr_t address, quint32 value) {
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
-    if (!h)
-        return false;
-    SIZE_T written = 0;
-    const BOOL ok = WriteProcessMemory(h, reinterpret_cast<LPVOID>(address), &value, sizeof(value), &written);
-    CloseHandle(h);
-    return ok && written == sizeof(value);
-}
-
-bool writeProcessUInt8(DWORD pid, uintptr_t address, quint8 value) {
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
-    if (!h)
-        return false;
-    SIZE_T written = 0;
-    const BOOL ok = WriteProcessMemory(h, reinterpret_cast<LPVOID>(address), &value, sizeof(value), &written);
-    CloseHandle(h);
-    return ok && written == sizeof(value);
-}
-
-bool readProcessUInt32(DWORD pid, uintptr_t address, quint32* out) {
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_OPERATION, FALSE, pid);
-    if (!h)
-        return false;
-    SIZE_T n = 0;
-    const BOOL ok = ReadProcessMemory(h, reinterpret_cast<LPCVOID>(address), out, sizeof(*out), &n);
-    CloseHandle(h);
-    return ok && n == sizeof(*out);
-}
-
-bool readProcessUInt64(DWORD pid, uintptr_t address, quint64* out) {
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_OPERATION, FALSE, pid);
-    if (!h)
-        return false;
-    SIZE_T n = 0;
-    const BOOL ok = ReadProcessMemory(h, reinterpret_cast<LPCVOID>(address), out, sizeof(*out), &n);
-    CloseHandle(h);
-    return ok && n == sizeof(*out);
-}
-
-bool readProcessPointer(DWORD pid, uintptr_t address, uintptr_t* out, bool is64) {
-    if (!out)
-        return false;
-    if (is64) {
-        quint64 v = 0;
-        if (!readProcessUInt64(pid, address, &v))
-            return false;
-        *out = static_cast<uintptr_t>(v);
-        return true;
-    }
-    quint32 v32 = 0;
-    if (!readProcessUInt32(pid, address, &v32))
-        return false;
-    *out = static_cast<uintptr_t>(v32);
-    return true;
-}
-
-// ---- Nick: apenas ASCII de gamertag ----
-QString stripColorCodes(const QString& name) {
-    QString out = name;
-    static const QRegularExpression re(QStringLiteral("\\^[0-9]"));
-    out.replace(re, QString());
-    return out.trimmed();
-}
-
-bool isPlausibleNick(const QString& s) {
-    if (s.size() < 3 || s.size() > 18)
-        return false;
-
-    static const char* blocked[] = {
-        "disconnect", "connect", "partystate", "memberjoin", "endlobby",
-        "notpresent", "server", "client", "host", "steam", "error",
-        "true", "false", "lobby", "party", "timeout", "update", nullptr
-    };
-    const QString low = s.toLower();
-    for (int i = 0; blocked[i]; ++i) {
-        if (low == QLatin1String(blocked[i]) || low.contains(QLatin1String(blocked[i])))
-            return false;
-    }
-
-    int letters = 0, digits = 0, other = 0;
-    for (const QChar& c : s) {
-        const ushort u = c.unicode();
-        if (u < 0x20 || u > 0x7E)
-            return false;
-        if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z'))
-            ++letters;
-        else if (u >= '0' && u <= '9')
-            ++digits;
-        else if (u == '_' || u == '-' || u == '.' || u == ' ')
-            ;
-        else
-            ++other;
-    }
-    if (letters < 3 || other > 2)
-        return false;
-    if (digits >= letters && digits >= 4)
-        return false;
-
-    int hexLetters = 0;
-    for (const QChar& c : s) {
-        const QChar l = c.toLower();
-        if ((l >= QLatin1Char('a') && l <= QLatin1Char('f')) || c.isDigit())
-            ++hexLetters;
-    }
-    if (hexLetters == s.size() && s.size() >= 6)
-        return false;
-    return true;
-}
-
-std::optional<QString> readCStringAscii(const u_char* data, int len, int offset, int maxLen = 18) {
-    if (offset < 0 || offset >= len)
-        return std::nullopt;
-    int end = offset;
-    while (end < len && end - offset < maxLen && data[end] >= 0x20 && data[end] <= 0x7E)
-        ++end;
-    if (end < len && data[end] != 0)
-        return std::nullopt;
-    const int n = end - offset;
-    if (n < 3)
-        return std::nullopt;
-    QString s = QString::fromLatin1(reinterpret_cast<const char*>(data + offset), n);
-    s = stripColorCodes(s);
-    if (!isPlausibleNick(s))
-        return std::nullopt;
-    return s;
-}
-
-struct PartyPlayerInfo {
-    QString name;
-    quint64 steamId = 0;
-    QString externalIp;
-    quint16 externalPort = 0;
-    QString internalIp;
-    quint16 internalPort = 0;
-};
-
-struct PartySnapshot {
-    QString hostIp;
-    quint16 hostPort = 0;
-    int playerCount = 0;
-    QList<PartyPlayerInfo> players;
-    qint64 updatedMs = 0;
-};
-
-static QString readNullUtf8Loose(const u_char* p, int len, int& offset, int maxLen = 32) {
-    if (offset < 0 || offset >= len)
-        return {};
-    const int start = offset;
-    while (offset < len && offset - start < maxLen && p[offset] != 0)
-        ++offset;
-    if (offset >= len && start == offset)
-        return {};
-    const int n = offset - start;
-    if (offset < len && p[offset] == 0)
-        ++offset;
-    if (n < 1 || n > maxLen)
-        return {};
-    QString s = QString::fromUtf8(reinterpret_cast<const char*>(p + start), n);
-    if (s.contains(QChar::ReplacementCharacter))
-        s = QString::fromLatin1(reinterpret_cast<const char*>(p + start), n);
-    static const QRegularExpression re(QStringLiteral("\\^[0-9]"));
-    s.replace(re, QString());
-    return s.trimmed();
-}
-
-static bool readU32(const u_char* p, int len, int& off, quint32* out) {
-    if (off + 4 > len) return false;
-    memcpy(out, p + off, 4);
-    off += 4;
-    return true;
-}
-
-static bool readU64(const u_char* p, int len, int& off, quint64* out) {
-    if (off + 8 > len) return false;
-    memcpy(out, p + off, 8);
-    off += 8;
-    return true;
-}
-
-static bool readU16(const u_char* p, int len, int& off, quint16* out) {
-    if (off + 2 > len) return false;
-    memcpy(out, p + off, 2);
-    off += 2;
-    return true;
-}
-
-static bool readByte(const u_char* p, int len, int& off, u_char* out) {
-    if (off >= len) return false;
-    *out = p[off++];
-    return true;
-}
-
-static QString ipFromBytes(const u_char* b) {
-    return QStringLiteral("%1.%2.%3.%4").arg(b[0]).arg(b[1]).arg(b[2]).arg(b[3]);
-}
-
-static bool mw2saNickOk(const QString& s) {
-    if (s.size() < 2 || s.size() > 18)
-        return false;
-    int letters = 0;
-    for (const QChar& c : s) {
-        const ushort u = c.unicode();
-        if (u < 0x20 || u > 0x7E)
-            return false;
-        if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z'))
-            ++letters;
-        else if ((u >= '0' && u <= '9') || u == '_' || u == '-' || u == '.' || u == ' ')
-            ;
-        else
-            return false;
-    }
-    if (letters < 2)
-        return false;
-    const QString low = s.toLower();
-    if (low.contains(QLatin1String("partystate")) || low == QLatin1String("disconnect") ||
-        low == QLatin1String("server") || low == QLatin1String("host"))
-        return false;
-    return true;
-}
-
-static bool looksLikeMemberAt(const u_char* p, int len, int pos) {
-    if (pos + 8 > len || p[pos] > 18)
-        return false;
-    int o = pos + 4;
-    const int start = o;
-    while (o < len && o - start < 24 && p[o] >= 0x20 && p[o] <= 0x7E)
-        ++o;
-    if (o >= len || p[o] != 0 || o == start)
-        return false;
-    const QString name = QString::fromLatin1(reinterpret_cast<const char*>(p + start), o - start);
-    return mw2saNickOk(name);
-}
-
-static bool parseOnePartyPlayer(const u_char* p, int len, int& off, PartyPlayerInfo* out) {
-    if (!out || off + 8 > len)
-        return false;
-    const int save = off;
-    u_char id = 0;
-    if (!readByte(p, len, off, &id) || id > 18) {
-        off = save;
-        return false;
-    }
-    off += 3;
-    if (off >= len) {
-        off = save;
-        return false;
-    }
-    const QString name = readNullUtf8Loose(p, len, off, 24);
-    if (!mw2saNickOk(name)) {
-        off = save;
-        return false;
-    }
-    quint32 unk4 = 0;
-    quint64 steam = 0;
-    if (!readU32(p, len, off, &unk4) || !readU64(p, len, off, &steam) || off + 12 > len) {
-        off = save;
-        return false;
-    }
-    const QString intIp = ipFromBytes(p + off); off += 4;
-    const QString extIp = ipFromBytes(p + off); off += 4;
-    quint16 intPort = 0, extPort = 0;
-    if (!readU16(p, len, off, &intPort) || !readU16(p, len, off, &extPort)) {
-        off = save;
-        return false;
-    }
-    intPort = quint16((intPort << 8) | (intPort >> 8));
-    extPort = quint16((extPort << 8) | (extPort >> 8));
-
-    int trailing = 45;
-    if (looksLikeMemberAt(p, len, off + 46) && !looksLikeMemberAt(p, len, off + 45))
-        trailing = 46;
-    if (off + trailing <= len)
-        off += trailing;
-
-    out->name = name;
-    out->steamId = steam;
-    out->internalIp = intIp;
-    out->externalIp = extIp;
-    out->internalPort = intPort;
-    out->externalPort = extPort;
-    return true;
-}
-
-static bool parsePartystatePayload(const u_char* payload, int payloadLen, PartySnapshot* snap) {
-    if (!payload || payloadLen < 32 || !snap)
-        return false;
-
-    int typeAt = -1;
-    for (int i = 0; i + 10 < payloadLen; ++i) {
-        if (memcmp(payload + i, "partystate", 10) == 0) {
-            typeAt = i;
-            break;
-        }
-    }
-    const bool oob = payloadLen >= 4 && payload[0] == 0xFF && payload[1] == 0xFF &&
-                     payload[2] == 0xFF && payload[3] == 0xFF;
-    if (typeAt < 0 && !oob)
-        return false;
-
-    QList<PartyPlayerInfo> players;
-
-    if (typeAt >= 4 && payload[typeAt - 1] == 0x30 && typeAt + 18 <= payloadLen) {
-        const int base = typeAt - 4;
-        const quint8 packetType = payload[base + 20] & 0x0F;
-        const int playerCount = payload[base + 21];
-        int body = -1;
-        if (packetType == 9)
-            body = base + 22;
-        else if (packetType == 4 || packetType == 8)
-            body = base + 130;
-
-        if (body >= 0 && playerCount >= 1 && playerCount <= 18 && body < payloadLen) {
-            int pos = body;
-            for (int i = 0; i < playerCount && pos + 40 < payloadLen; ++i) {
-                PartyPlayerInfo pl;
-                const int before = pos;
-                if (!parseOnePartyPlayer(payload, payloadLen, pos, &pl)) {
-                    pos = before + 1;
-                    --i;
-                    continue;
-                }
-                if (pl.steamId != 0 &&
-                    std::any_of(players.constBegin(), players.constEnd(),
-                                [&](const PartyPlayerInfo& x) { return x.steamId == pl.steamId; }))
-                    continue;
-                players.append(pl);
-            }
-        }
-    }
-
-    if (players.isEmpty()) {
-        for (int pos = 0; pos + 40 < payloadLen; ++pos) {
-            int p = pos;
-            PartyPlayerInfo pl;
-            if (parseOnePartyPlayer(payload, payloadLen, p, &pl)) {
-                if (pl.steamId != 0 &&
-                    std::any_of(players.constBegin(), players.constEnd(),
-                                [&](const PartyPlayerInfo& x) { return x.steamId == pl.steamId; })) {
-                    pos = p - 1;
-                    continue;
-                }
-                players.append(pl);
-                pos = p - 1;
-                if (players.size() >= 18)
-                    break;
-            }
-        }
-    }
-
-    if (players.isEmpty())
-        return false;
-
-    snap->players = players;
-    snap->playerCount = players.size();
-    snap->hostIp = players.first().externalIp;
-    snap->hostPort = players.first().externalPort;
-    snap->updatedMs = QDateTime::currentMSecsSinceEpoch();
-    return true;
-}
-
-static QMap<QString, QString> extractPlayersMw2saStyle(const u_char* payload, int payloadLen) {
-    QMap<QString, QString> byIp;
-    PartySnapshot snap;
-    if (!parsePartystatePayload(payload, payloadLen, &snap))
-        return byIp;
-    for (const PartyPlayerInfo& pl : snap.players) {
-        if (!pl.externalIp.isEmpty() && pl.externalIp != QLatin1String("0.0.0.0"))
-            byIp[pl.externalIp] = pl.name;
-        if (!pl.internalIp.isEmpty() && pl.internalIp != QLatin1String("0.0.0.0"))
-            byIp[pl.internalIp] = pl.name;
-    }
-    return byIp;
-}
-
-static QStringList scanGamertagsInPayload(const u_char* payload, int payloadLen, int maxTags = 18) {
-    QStringList tags;
-    if (!payload || payloadLen < 8)
-        return tags;
-    for (int i = 0; i + 4 < payloadLen && tags.size() < maxTags; ++i) {
-        if (auto s = readCStringAscii(payload, payloadLen, i)) {
-            if (!tags.contains(*s))
-                tags.append(*s);
-            i += s->size();
-        }
-    }
-    return tags;
-}
-
-QStringList scanProcessForNicks(DWORD pid) {
-    QStringList found;
-    if (!pid)
-        return found;
-
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (!h)
-        h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h)
-        return found;
-
-    QSet<QString> unique;
-    MEMORY_BASIC_INFORMATION mbi{};
-    uintptr_t addr = 0;
-    std::vector<char> buf;
-
-    while (VirtualQueryEx(h, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
-        const bool okRegion =
-            mbi.State == MEM_COMMIT &&
-            (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ |
-                            PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) &&
-            !(mbi.Protect & PAGE_GUARD);
-
-        if (okRegion && mbi.RegionSize >= 64 && mbi.RegionSize <= 8 * 1024 * 1024) {
-            buf.resize(static_cast<size_t>(mbi.RegionSize));
-            SIZE_T got = 0;
-            if (ReadProcessMemory(h, mbi.BaseAddress, buf.data(), buf.size(), &got) && got > 32) {
-                for (size_t i = 0; i + 4 < got; ++i) {
-                    if (buf[i] < 0x41 || buf[i] > 0x7A)
-                        continue;
-                    size_t end = i;
-                    while (end < got && end - i < 18 &&
-                           buf[end] >= 0x20 && buf[end] <= 0x7E)
-                        ++end;
-                    if (end >= got || buf[end] != 0)
-                        continue;
-                    const int n = static_cast<int>(end - i);
-                    if (n < 3)
-                        continue;
-                    const QString s = stripColorCodes(QString::fromLatin1(buf.data() + i, n));
-                    if (!isPlausibleNick(s))
-                        continue;
-                    if (!unique.contains(s)) {
-                        unique.insert(s);
-                        found.append(s);
-                    }
-                    if (found.size() >= 24)
-                        break;
-                    i = end;
-                }
-            }
-        }
-        if (found.size() >= 24)
-            break;
-        const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (next <= addr)
-            break;
-        addr = next;
-    }
-    CloseHandle(h);
-    return found;
-}
-
-std::vector<int> parsePattern(const QString& patternText) {
-    std::vector<int> out;
-    QString cleaned = patternText;
-    cleaned.replace(',', ' ');
-    cleaned.replace(':', ' ');
-    for (const QString& t0 : cleaned.simplified().split(' ', Qt::SkipEmptyParts)) {
-        QString t = t0.trimmed();
-        if (t.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
-            t = t.mid(2);
-        if (t == QLatin1String("??") || t == QLatin1String("?") || t == QLatin1String("**")) {
-            out.push_back(-1);
-            continue;
-        }
-        if (t.size() > 2)
-            continue;
-        bool ok = false;
-        const int v = t.toInt(&ok, 16);
-        if (!ok || v < 0 || v > 255)
-            continue;
-        out.push_back(v);
-    }
-    return out;
-}
-
-bool matchPatternAt(const uint8_t* data, size_t len, const std::vector<int>& pattern) {
-    if (len < pattern.size())
-        return false;
-    for (size_t j = 0; j < pattern.size(); ++j) {
-        if (pattern[j] >= 0 && data[j] != static_cast<uint8_t>(pattern[j]))
-            return false;
-    }
-    return true;
-}
-
-uintptr_t scanRegion(HANDLE hProcess, uintptr_t base, size_t size, const std::vector<int>& pattern) {
-    if (pattern.empty() || size < pattern.size())
-        return 0;
-    constexpr size_t kChunk = 256 * 1024;
-    std::vector<uint8_t> buffer(kChunk + pattern.size());
-    size_t offset = 0;
-    while (offset < size) {
-        const size_t toRead = (std::min)(kChunk + pattern.size(), size - offset);
-        SIZE_T bytesRead = 0;
-        if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(base + offset),
-                               buffer.data(), toRead, &bytesRead) ||
-            bytesRead < pattern.size()) {
-            offset += kChunk;
-            continue;
-        }
-        for (size_t i = 0; i + pattern.size() <= bytesRead; ++i) {
-            if (matchPatternAt(buffer.data() + i, bytesRead - i, pattern))
-                return base + offset + i;
-        }
-        offset += (bytesRead > pattern.size()) ? (bytesRead - pattern.size() + 1) : kChunk;
-    }
-    return 0;
-}
-
-uintptr_t scanProcessReadable(DWORD pid, const std::vector<int>& pattern, uintptr_t* moduleBaseOut) {
-    if (!pid || pattern.empty())
-        return 0;
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (!h)
-        h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h)
-        return 0;
-
-    uintptr_t moduleBase = 0;
-    size_t moduleSize = 0;
-    HMODULE mods[1]{};
-    DWORD needed = 0;
-    if (EnumProcessModules(h, mods, sizeof(mods), &needed) && needed >= sizeof(HMODULE)) {
-        MODULEINFO mi{};
-        if (GetModuleInformation(h, mods[0], &mi, sizeof(mi))) {
-            moduleBase = reinterpret_cast<uintptr_t>(mi.lpBaseOfDll);
-            moduleSize = mi.SizeOfImage;
-        }
-    }
-    if (moduleBaseOut)
-        *moduleBaseOut = moduleBase;
-
-    if (moduleBase && moduleSize) {
-        if (const uintptr_t hit = scanRegion(h, moduleBase, moduleSize, pattern)) {
-            CloseHandle(h);
-            return hit;
-        }
-    }
-
-    MEMORY_BASIC_INFORMATION mbi{};
-    uintptr_t addr = 0;
-    while (VirtualQueryEx(h, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
-        const bool readable =
-            mbi.State == MEM_COMMIT &&
-            (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ |
-                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY | PAGE_WRITECOPY)) &&
-            !(mbi.Protect & PAGE_GUARD);
-        if (readable && mbi.RegionSize >= pattern.size()) {
-            if (const uintptr_t hit = scanRegion(h, reinterpret_cast<uintptr_t>(mbi.BaseAddress),
-                                                 mbi.RegionSize, pattern)) {
-                CloseHandle(h);
-                return hit;
-            }
-        }
-        const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (next <= addr)
-            break;
-        addr = next;
-    }
-    CloseHandle(h);
-    return 0;
-}
-
-struct ResolvedGlobal {
-    uintptr_t instructionVa = 0;
-    uintptr_t globalVa = 0;
-};
-
-std::vector<ResolvedGlobal> resolveRipGlobalsNear(DWORD pid, uintptr_t hitVa, bool is64) {
-    std::vector<ResolvedGlobal> out;
-    if (!pid || !hitVa || !is64)
-        return out;
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (!h)
-        return out;
-    const size_t before = 64, after = 128;
-    const uintptr_t start = hitVa > before ? hitVa - before : hitVa;
-    std::vector<uint8_t> buf(before + after);
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(h, reinterpret_cast<LPCVOID>(start), buf.data(), buf.size(), &got) ||
-        got < 7) {
-        CloseHandle(h);
-        return out;
-    }
-    CloseHandle(h);
-    for (size_t i = 0; i + 7 <= got; ++i) {
-        if (buf[i] == 0x48 && buf[i + 1] == 0x89 && buf[i + 2] == 0x05) {
-            const int32_t disp = *reinterpret_cast<const int32_t*>(&buf[i + 3]);
-            const uintptr_t instrVa = start + i;
-            out.push_back({instrVa, static_cast<uintptr_t>(static_cast<int64_t>(instrVa) + 7 + static_cast<int64_t>(disp))});
-        }
-    }
-    return out;
 }
 
 QString defaultAobFor(GameKind g) {
@@ -773,12 +113,13 @@ class MainWindow final : public QMainWindow {
 public:
     MainWindow() {
         setWindowTitle(QStringLiteral("MW Lobby Admin Roni"));
-        resize(1280, 800);
+        resize(1320, 860);
         setStyleSheet(QStringLiteral(
             "QMainWindow, QWidget { background:#111827; color:#e5e7eb; font-family:Segoe UI; font-size:10pt; }"
-            "QPushButton, QComboBox, QLineEdit, QSpinBox { background:#263449; border:1px solid #42536b; border-radius:6px; padding:8px; }"
+            "QPushButton, QComboBox, QLineEdit, QSpinBox { background:#263449; border:1px solid #42536b; border-radius:6px; padding:7px; }"
             "QPushButton:hover { background:#344861; }"
-            "QTableWidget { background:#172235; alternate-background-color:#1d2b40; gridline-color:#334155; border:1px solid #334155; }"
+            "QPushButton:disabled { background:#1b2434; color:#64748b; }"
+            "QTableWidget, QPlainTextEdit { background:#172235; alternate-background-color:#1d2b40; gridline-color:#334155; border:1px solid #334155; }"
             "QHeaderView::section { background:#263449; padding:8px; border:0; }"
             "QGroupBox { border:1px solid #334155; border-radius:8px; margin-top:10px; padding-top:12px; }"));
 
@@ -827,7 +168,7 @@ public:
         r1->addWidget(processNameEdit_);
         r1->addWidget(new QLabel(QStringLiteral("Offset/alvo (hex):")));
         offsetEdit_ = new QLineEdit(QStringLiteral("0"));
-        offsetEdit_->setMaximumWidth(140);
+        offsetEdit_->setMaximumWidth(160);
         r1->addWidget(offsetEdit_);
         r1->addWidget(new QLabel(QStringLiteral("Valor:")));
         forceValueSpin_ = new QSpinBox();
@@ -859,8 +200,10 @@ public:
         layout->addWidget(fhBox);
 
         search_ = new QLineEdit();
-        search_->setPlaceholderText(QStringLiteral("Filtrar..."));
+        search_->setPlaceholderText(QStringLiteral("Filtrar por nick, IP, porta ou status..."));
         layout->addWidget(search_);
+
+        auto* splitter = new QSplitter(Qt::Vertical, this);
 
         table_ = new QTableWidget(0, 7);
         table_->setHorizontalHeaderLabels(
@@ -873,13 +216,37 @@ public:
         table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         table_->setAlternatingRowColors(true);
         table_->setSortingEnabled(true);
-        layout->addWidget(table_, 1);
+        splitter->addWidget(table_);
 
-        status_ = new QLabel(QStringLiteral("Pronto."));
+        auto* logBox = new QGroupBox(QStringLiteral("Log de diagnostico e engenharia reversa"));
+        auto* logLayout = new QVBoxLayout(logBox);
+        auto* logHeader = new QHBoxLayout();
+        verbosePacketLog_ = new QCheckBox(QStringLiteral("Registrar eventos partystate"));
+        verbosePacketLog_->setChecked(true);
+        clearLogButton_ = new QPushButton(QStringLiteral("Limpar log"));
+        logHeader->addWidget(verbosePacketLog_);
+        logHeader->addStretch();
+        logHeader->addWidget(clearLogButton_);
+        logLayout->addLayout(logHeader);
+
+        logView_ = new QPlainTextEdit();
+        logView_->setReadOnly(true);
+        logView_->setMaximumBlockCount(500);
+        logView_->setMinimumHeight(130);
+        logLayout->addWidget(logView_);
+        splitter->addWidget(logBox);
+
+        splitter->setStretchFactor(0, 3);
+        splitter->setStretchFactor(1, 1);
+        layout->addWidget(splitter, 1);
+
+        status_ = new QLabel(isRunningElevated()
+                                 ? QStringLiteral("Pronto (Administrador).")
+                                 : QStringLiteral("Pronto (sem Admin: Firewall e memoria podem exigir elevacao)."));
         layout->addWidget(status_);
         setCentralWidget(root);
 
-        connect(detectButton_, &QPushButton::clicked, this, [this] { detectAndApplyGame(); });
+        connect(detectButton_, &QPushButton::clicked, this, [this] { detectAndApplyGame(true); });
         connect(refreshButton_, &QPushButton::clicked, this, [this] { loadAdapters(); });
         connect(startButton_, &QPushButton::clicked, this, [this] { startCapture(); });
         connect(stopButton_, &QPushButton::clicked, this, [this] { stopCapture(); });
@@ -890,17 +257,24 @@ public:
         connect(search_, &QLineEdit::textChanged, this, [this] { filterRows(); });
         connect(offsetEdit_, &QLineEdit::textEdited, this, [this] { resolvedAddress_ = parseManualOffset(); });
         connect(scanButton_, &QPushButton::clicked, this, [this] { runPatternScan(); });
+        connect(clearLogButton_, &QPushButton::clicked, logView_, &QPlainTextEdit::clear);
         connect(forceHostButton_, &QPushButton::toggled, this, [this](bool on) {
-            if (on) startForceHost(); else stopForceHost();
+            if (on)
+                startForceHost();
+            else
+                stopForceHost();
         });
 
+        appendLog(isRunningElevated()
+                      ? QStringLiteral("Aplicativo iniciado com privilegios de Administrador.")
+                      : QStringLiteral("Aviso: aplicativo iniciado sem privilegios de Administrador."));
         loadAdapters();
-        detectAndApplyGame();
+        detectAndApplyGame(true);
 
         auto* timer = new QTimer(this);
         connect(timer, &QTimer::timeout, this, [this] {
             if (game_.load() == GameKind::Unknown)
-                detectAndApplyGame();
+                detectAndApplyGame(false);
         });
         timer->start(5000);
     }
@@ -918,13 +292,15 @@ private:
     QComboBox* adapters_{};
     QPushButton *refreshButton_{}, *startButton_{}, *stopButton_{}, *memNickButton_{};
     QPushButton *blockButton_{}, *unblockButton_{}, *exportButton_{};
-    QPushButton *forceHostButton_{}, *scanButton_{};
+    QPushButton *forceHostButton_{}, *scanButton_{}, *clearLogButton_{};
     QLineEdit *search_{}, *processNameEdit_{}, *offsetEdit_{}, *patternEdit_{};
     QSpinBox* forceValueSpin_{};
-    QCheckBox* usePointerPlus12_{};
+    QCheckBox *usePointerPlus12_{}, *verbosePacketLog_{};
     QLabel *status_{}, *forceHostStatus_{};
     QTableWidget* table_{};
+    QPlainTextEdit* logView_{};
 
+    std::mutex pcapMutex_;
     pcap_t* captureHandle_{};
     std::thread captureThread_;
     std::atomic_bool running_{false};
@@ -942,6 +318,13 @@ private:
     std::thread forceHostThread_;
     std::atomic<uintptr_t> resolvedAddress_{0};
 
+    void appendLog(const QString& line) {
+        if (!logView_)
+            return;
+        const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+        logView_->appendPlainText(QStringLiteral("[%1] %2").arg(ts, line));
+    }
+
     void joinWorkerThreads() {
         if (scanThread_.joinable())
             scanThread_.join();
@@ -950,32 +333,45 @@ private:
     }
 
     void applyBpfFilter() {
+        std::lock_guard<std::mutex> lock(pcapMutex_);
         if (!captureHandle_)
             return;
         bpf_program filter{};
-        if (pcap_compile(captureHandle_, &filter, bpfForGame(game_.load()), 1, PCAP_NETMASK_UNKNOWN) == 0) {
+        const char* expr = bpfForGame(game_.load());
+        if (pcap_compile(captureHandle_, &filter, expr, 1, PCAP_NETMASK_UNKNOWN) == 0) {
             pcap_setfilter(captureHandle_, &filter);
             pcap_freecode(&filter);
+            appendLog(QStringLiteral("Filtro BPF aplicado: %1").arg(QString::fromLatin1(expr)));
+        } else {
+            appendLog(QStringLiteral("Falha ao compilar BPF: %1")
+                          .arg(QString::fromLocal8Bit(pcap_geterr(captureHandle_))));
         }
     }
 
-    void detectAndApplyGame() {
+    void detectAndApplyGame(bool updateInputs) {
         QString proc;
         const GameKind previous = game_.load();
         const GameKind detected = detectGame(&proc);
         game_.store(detected);
 
         if (detected == GameKind::MW2) {
-            gameLabel_->setText(QStringLiteral("Jogo: MW2 (iw4mp.exe) | portas 28960+ / 30000+"));
-            processNameEdit_->setText(QStringLiteral("iw4mp.exe"));
-            patternEdit_->setText(defaultAobFor(GameKind::MW2));
+            gameLabel_->setText(QStringLiteral("Jogo: MW2 (iw4mp.exe) | portas 28960+ / 27014-27016 / 30000+"));
+            if (updateInputs || previous == GameKind::Unknown) {
+                processNameEdit_->setText(QStringLiteral("iw4mp.exe"));
+                patternEdit_->setText(defaultAobFor(GameKind::MW2));
+            }
         } else if (detected == GameKind::MW3) {
             gameLabel_->setText(QStringLiteral("Jogo: MW3 (iw5mp.exe) | portas 3074 / 27014-27036 / 30000+"));
-            processNameEdit_->setText(QStringLiteral("iw5mp.exe"));
-            patternEdit_->setText(defaultAobFor(GameKind::MW3));
+            if (updateInputs || previous == GameKind::Unknown) {
+                processNameEdit_->setText(QStringLiteral("iw5mp.exe"));
+                patternEdit_->setText(defaultAobFor(GameKind::MW3));
+            }
         } else {
             gameLabel_->setText(QStringLiteral("Jogo: nao detectado - abra MW2 ou MW3"));
         }
+
+        if (previous != detected && detected != GameKind::Unknown)
+            appendLog(QStringLiteral("Processo detectado: %1").arg(proc));
 
         if (running_.load() && previous != detected)
             applyBpfFilter();
@@ -990,7 +386,9 @@ private:
         char errbuf[PCAP_ERRBUF_SIZE]{};
         pcap_if_t* all = nullptr;
         if (pcap_findalldevs(&all, errbuf) == -1) {
-            status_->setText(QString::fromLocal8Bit(errbuf));
+            const QString err = QString::fromLocal8Bit(errbuf);
+            status_->setText(err);
+            appendLog(QStringLiteral("Erro Npcap pcap_findalldevs: %1").arg(err));
             return;
         }
         for (pcap_if_t* d = all; d; d = d->next) {
@@ -1000,6 +398,7 @@ private:
         }
         pcap_freealldevs(all);
         status_->setText(QStringLiteral("%1 interface(s)").arg(adapters_->count()));
+        appendLog(QStringLiteral("Interfaces carregadas: %1").arg(adapters_->count()));
     }
 
     void startCapture() {
@@ -1011,24 +410,38 @@ private:
         }
         const QByteArray device = adapters_->currentData().toString().toLocal8Bit();
         char errbuf[PCAP_ERRBUF_SIZE]{};
-        captureHandle_ = pcap_open_live(device.constData(), 65536, 1, 1000, errbuf);
-        if (!captureHandle_) {
-            QMessageBox::critical(this, QStringLiteral("Erro"), QString::fromLocal8Bit(errbuf));
-            return;
+
+        {
+            std::lock_guard<std::mutex> lock(pcapMutex_);
+            captureHandle_ = pcap_open_live(device.constData(), 65536, 1, 1000, errbuf);
+            if (!captureHandle_) {
+                const QString err = QString::fromLocal8Bit(errbuf);
+                appendLog(QStringLiteral("Erro ao abrir interface: %1").arg(err));
+                QMessageBox::critical(this, QStringLiteral("Erro"), err);
+                return;
+            }
         }
+
         applyBpfFilter();
         running_ = true;
         startButton_->setEnabled(false);
         stopButton_->setEnabled(true);
         adapters_->setEnabled(false);
         status_->setText(QStringLiteral("Capturando..."));
+        appendLog(QStringLiteral("Captura iniciada em: %1").arg(adapters_->currentText()));
 
         QPointer<MainWindow> self(this);
         captureThread_ = std::thread([this, self] {
-            pcap_pkthdr* header = nullptr;
-            const u_char* packet = nullptr;
             while (running_) {
-                const int r = pcap_next_ex(captureHandle_, &header, &packet);
+                pcap_pkthdr* header = nullptr;
+                const u_char* packet = nullptr;
+                int r = 0;
+                {
+                    std::lock_guard<std::mutex> lock(pcapMutex_);
+                    if (!captureHandle_)
+                        break;
+                    r = pcap_next_ex(captureHandle_, &header, &packet);
+                }
                 if (r == 1 && header && packet)
                     processPacket(header, packet, self);
                 else if (r == -1 || r == -2)
@@ -1041,24 +454,35 @@ private:
         if (!running_ && !captureThread_.joinable())
             return;
         running_ = false;
-        if (captureHandle_)
-            pcap_breakloop(captureHandle_);
+        {
+            std::lock_guard<std::mutex> lock(pcapMutex_);
+            if (captureHandle_)
+                pcap_breakloop(captureHandle_);
+        }
         if (captureThread_.joinable())
             captureThread_.join();
-        if (captureHandle_) {
-            pcap_close(captureHandle_);
-            captureHandle_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(pcapMutex_);
+            if (captureHandle_) {
+                pcap_close(captureHandle_);
+                captureHandle_ = nullptr;
+            }
         }
-        if (startButton_) startButton_->setEnabled(true);
-        if (stopButton_) stopButton_->setEnabled(false);
-        if (adapters_) adapters_->setEnabled(true);
-        if (status_) status_->setText(QStringLiteral("Captura parada."));
+        if (startButton_)
+            startButton_->setEnabled(true);
+        if (stopButton_)
+            stopButton_->setEnabled(false);
+        if (adapters_)
+            adapters_->setEnabled(true);
+        if (status_)
+            status_->setText(QStringLiteral("Captura parada."));
+        appendLog(QStringLiteral("Captura parada."));
     }
 
     void processPacket(const pcap_pkthdr* header, const u_char* packet, QPointer<MainWindow> self) {
         if (!header || !packet || header->caplen < 42)
             return;
-        if (((quint16(packet[12]) << 8) | packet[13]) != 0x0800)
+        if (qFromBigEndian<quint16>(packet + 12) != 0x0800)
             return;
         const u_char* ip = packet + 14;
         if ((ip[0] >> 4) != 4 || ip[9] != 17)
@@ -1066,13 +490,13 @@ private:
         const int ihl = int(ip[0] & 0x0f) * 4;
         if (ihl < 20 || header->caplen < unsigned(14 + ihl + 8))
             return;
-        if (((quint16(ip[6]) << 8) | ip[7]) & 0x3fff)
+        if (qFromBigEndian<quint16>(ip + 6) & 0x3fff)
             return;
 
         const GameKind activeGame = game_.load();
         const u_char* udp = ip + ihl;
-        const quint16 srcPort = (quint16(udp[0]) << 8) | udp[1];
-        const quint16 dstPort = (quint16(udp[2]) << 8) | udp[3];
+        const quint16 srcPort = qFromBigEndian<quint16>(udp);
+        const quint16 dstPort = qFromBigEndian<quint16>(udp + 2);
         const bool srcGame = isTargetPort(srcPort, activeGame);
         const bool dstGame = isTargetPort(dstPort, activeGame);
         if (srcGame == dstGame)
@@ -1088,10 +512,21 @@ private:
         const int payLen = int(header->caplen) - payOff;
         QMap<QString, QString> ipToNick;
         QStringList payloadNicks;
+        PartySnapshot snap;
+        bool parsedParty = false;
+
         if (payLen >= 32) {
-            ipToNick = extractPlayersMw2saStyle(packet + payOff, payLen);
-            if (activeGame == GameKind::MW3 && ipToNick.isEmpty())
+            parsedParty = parsePartystatePayload(packet + payOff, payLen, &snap);
+            if (parsedParty) {
+                for (const PartyPlayerInfo& pl : snap.players) {
+                    if (!pl.externalIp.isEmpty() && pl.externalIp != QLatin1String("0.0.0.0"))
+                        ipToNick[pl.externalIp] = pl.name;
+                    if (!pl.internalIp.isEmpty() && pl.internalIp != QLatin1String("0.0.0.0"))
+                        ipToNick[pl.internalIp] = pl.name;
+                }
+            } else if (activeGame == GameKind::MW3) {
                 payloadNicks = scanGamertagsInPayload(packet + payOff, payLen);
+            }
         }
 
         const QString time = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
@@ -1100,9 +535,16 @@ private:
 
         const QString nick = ipToNick.value(remoteIp);
 
-        QMetaObject::invokeMethod(self, [self, remoteIp, remotePort, outgoing, time, nick, ipToNick, payloadNicks] {
+        QMetaObject::invokeMethod(self, [self, remoteIp, remotePort, outgoing, time, nick,
+                                         ipToNick, payloadNicks, parsedParty, snap] {
             if (!self)
                 return;
+            if (parsedParty && self->verbosePacketLog_->isChecked()) {
+                self->appendLog(QStringLiteral("partystate (%1 jogador(es)) | host %2:%3")
+                                    .arg(snap.playerCount)
+                                    .arg(snap.hostIp)
+                                    .arg(snap.hostPort));
+            }
             self->noteNetworkNicks(payloadNicks);
             self->upsertRow(remoteIp, remotePort, outgoing, time, nick);
             if (nick.isEmpty() && ipToNick.isEmpty() && payloadNicks.size() == 1)
@@ -1117,8 +559,11 @@ private:
 
     void noteNetworkNicks(const QStringList& nicks) {
         for (const QString& n : nicks) {
-            if (!networkNicks_.contains(n))
+            if (!networkNicks_.contains(n)) {
                 networkNicks_.append(n);
+                if (verbosePacketLog_->isChecked())
+                    appendLog(QStringLiteral("Gamertag extraido do payload MW3: %1").arg(n));
+            }
         }
     }
 
@@ -1127,7 +572,10 @@ private:
         const QString portStr = QString::number(port);
         const QString key = ip + QLatin1Char(':') + portStr;
         EndpointStats& st = stats_[key];
-        if (outgoing) ++st.packetsOut; else ++st.packetsIn;
+        if (outgoing)
+            ++st.packetsOut;
+        else
+            ++st.packetsIn;
         st.lastSeen = time;
         if (!nick.isEmpty() && isPlausibleNick(nick))
             st.nick = nick;
@@ -1148,8 +596,10 @@ private:
         }
 
         QString dir = QStringLiteral("Entrada");
-        if (st.packetsIn && st.packetsOut) dir = QStringLiteral("Bidirecional");
-        else if (st.packetsOut) dir = QStringLiteral("Saida");
+        if (st.packetsIn && st.packetsOut)
+            dir = QStringLiteral("Bidirecional");
+        else if (st.packetsOut)
+            dir = QStringLiteral("Saida");
 
         const quint64 totalPackets = st.packetsIn + st.packetsOut;
         const QString pktLabel = QStringLiteral("%1 / %2").arg(st.packetsIn).arg(st.packetsOut);
@@ -1176,29 +626,28 @@ private:
 
         int nicks = 0;
         for (auto it = stats_.cbegin(); it != stats_.cend(); ++it)
-            if (!it.value().nick.isEmpty()) ++nicks;
+            if (!it.value().nick.isEmpty())
+                ++nicks;
         status_->setText(QStringLiteral("Endpoints: %1 | Nicks rede: %2 | Nicks memoria: %3 | Nicks payload MW3: %4")
-                             .arg(table_->rowCount()).arg(nicks).arg(memoryNicks_.size())
+                             .arg(table_->rowCount())
+                             .arg(nicks)
+                             .arg(memoryNicks_.size())
                              .arg(networkNicks_.size()));
     }
 
     void applyNickToIp(const QString& ip, const QString& nick) {
         if (ip.isEmpty() || nick.isEmpty())
             return;
+        for (auto it = stats_.begin(); it != stats_.end(); ++it) {
+            if (it.key().startsWith(ip + QLatin1Char(':')))
+                it.value().nick = nick;
+        }
         for (int i = 0; i < table_->rowCount(); ++i) {
             if (table_->item(i, 1) && table_->item(i, 1)->text() == ip) {
                 if (!table_->item(i, 0))
                     table_->setItem(i, 0, new QTableWidgetItem());
                 table_->item(i, 0)->setText(nick);
-                const QString port = table_->item(i, 2) ? table_->item(i, 2)->text() : QString();
-                const QString key = ip + QLatin1Char(':') + port;
-                if (stats_.contains(key))
-                    stats_[key].nick = nick;
             }
-        }
-        for (auto it = stats_.begin(); it != stats_.end(); ++it) {
-            if (it.key().startsWith(ip + QLatin1Char(':')))
-                it.value().nick = nick;
         }
     }
 
@@ -1206,7 +655,7 @@ private:
         if (memScanBusy_.exchange(true))
             return;
         const QString proc = processNameEdit_->text().trimmed();
-        const DWORD pid = findProcessId(proc);
+        const DWORD pid = findProcessIdByName(proc);
         if (!pid) {
             memScanBusy_ = false;
             QMessageBox::warning(this, QStringLiteral("Memoria"),
@@ -1219,6 +668,7 @@ private:
 
         memNickButton_->setEnabled(false);
         status_->setText(QStringLiteral("Varrendo memoria em segundo plano..."));
+        appendLog(QStringLiteral("Iniciando varredura de nicks na memoria (PID %1)...").arg(pid));
         QPointer<MainWindow> self(this);
 
         memScanThread_ = std::thread([this, self, pid] {
@@ -1232,6 +682,7 @@ private:
 
                 if (found.isEmpty()) {
                     self->status_->setText(QStringLiteral("Nenhum nick encontrado na memoria."));
+                    self->appendLog(QStringLiteral("Varredura concluida: nenhum nick plausivel encontrado."));
                     QMessageBox::information(
                         self, QStringLiteral("Memoria"),
                         QStringLiteral("Nenhum nick plausivel encontrado.\n"
@@ -1243,6 +694,7 @@ private:
                 for (const QString& n : found)
                     msg += QStringLiteral(" - ") + n + QLatin1Char('\n');
                 self->status_->setText(QStringLiteral("Nicks memoria: %1").arg(found.size()));
+                self->appendLog(QStringLiteral("Varredura concluida: %1 nick(s) encontrado(s).").arg(found.size()));
                 QMessageBox::information(self, QStringLiteral("Nicks (memoria)"), msg);
             }, Qt::QueuedConnection);
         });
@@ -1257,8 +709,8 @@ private:
 
     void refreshIpStatusInTable(const QString& ip) {
         const QString statusText = blocked_.contains(ip)
-            ? QStringLiteral("Bloqueado")
-            : QStringLiteral("Observado");
+                                       ? QStringLiteral("Bloqueado")
+                                       : QStringLiteral("Observado");
         for (int i = 0; i < table_->rowCount(); ++i) {
             if (table_->item(i, 1) && table_->item(i, 1)->text() == ip) {
                 if (!table_->item(i, 5))
@@ -1274,9 +726,14 @@ private:
             QMessageBox::information(this, QStringLiteral("Firewall"), QStringLiteral("Selecione uma linha."));
             return;
         }
+        if (!isRunningElevated()) {
+            QMessageBox::warning(this, QStringLiteral("Firewall"),
+                                 QStringLiteral("Execute o aplicativo como Administrador para alterar regras do Firewall."));
+            return;
+        }
 
-        const QString ruleIn = quoteForNetsh(QStringLiteral("MWLobbyAdmin_Block_In_%1").arg(ip));
-        const QString ruleOut = quoteForNetsh(QStringLiteral("MWLobbyAdmin_Block_Out_%1").arg(ip));
+        const QString ruleIn = sanitizeFirewallRuleName(QStringLiteral("MWLobbyAdmin_Block_In_%1").arg(ip));
+        const QString ruleOut = sanitizeFirewallRuleName(QStringLiteral("MWLobbyAdmin_Block_Out_%1").arg(ip));
 
         QProcess::execute(QStringLiteral("netsh"),
                           {QStringLiteral("advfirewall"), QStringLiteral("firewall"),
@@ -1309,13 +766,16 @@ private:
             pOut.waitForFinished(10000);
 
             if (pIn.exitCode() != 0 || pOut.exitCode() != 0) {
+                appendLog(QStringLiteral("Erro ao aplicar regras netsh para IP %1").arg(ip));
                 QMessageBox::warning(this, QStringLiteral("Firewall"),
-                                     QStringLiteral("Falha ao aplicar regra. Execute como Administrador."));
+                                     QStringLiteral("Falha ao aplicar regra de firewall."));
                 return;
             }
             blocked_.insert(ip);
+            appendLog(QStringLiteral("Firewall: IP %1 bloqueado (entrada/saida).").arg(ip));
         } else {
             blocked_.remove(ip);
+            appendLog(QStringLiteral("Firewall: IP %1 desbloqueado.").arg(ip));
         }
 
         refreshIpStatusInTable(ip);
@@ -1335,7 +795,7 @@ private:
         if (!f.open(QIODevice::WriteOnly | QIODevice::Text))
             return;
         QTextStream out(&f);
-        out << "Nick,IP,Porta,In,Out,Direcao,Status,Ultima\n";
+        out << "Nick,IP,Porta,PacotesInOut,Direcao,Status,Ultima\n";
         for (int r = 0; r < table_->rowCount(); ++r) {
             QStringList cols;
             for (int c = 0; c < 7; ++c) {
@@ -1344,6 +804,7 @@ private:
             }
             out << cols.join(QLatin1Char(',')) << "\n";
         }
+        appendLog(QStringLiteral("CSV exportado para: %1").arg(path));
     }
 
     void filterRows() {
@@ -1370,7 +831,7 @@ private:
         if (scanBusy_.exchange(true))
             return;
         const QString proc = processNameEdit_->text().trimmed();
-        const DWORD pid = findProcessId(proc);
+        const DWORD pid = findProcessIdByName(proc);
         if (!pid) {
             scanBusy_ = false;
             QMessageBox::warning(this, QStringLiteral("Scan"), QStringLiteral("Processo nao encontrado."));
@@ -1390,6 +851,10 @@ private:
         const bool is64 = isProcess64Bit(pid);
         scanButton_->setEnabled(false);
         forceHostStatus_->setText(QStringLiteral("Escaneando em segundo plano..."));
+        appendLog(QStringLiteral("Iniciando scan AOB em %1 (PID %2, %3-bit)...")
+                      .arg(proc)
+                      .arg(pid)
+                      .arg(is64 ? 64 : 32));
         QPointer<MainWindow> self(this);
 
         scanThread_ = std::thread([this, self, pid, is64, pattern] {
@@ -1411,6 +876,7 @@ private:
 
                 if (!found) {
                     self->forceHostStatus_->setText(QStringLiteral("Pattern nao encontrado"));
+                    self->appendLog(QStringLiteral("Scan AOB falhou (base 0x%1).").arg(modBase, 0, 16));
                     QMessageBox::warning(self, QStringLiteral("Scan"),
                                          QStringLiteral("AOB nao encontrado. Base=0x%1").arg(modBase, 0, 16));
                     return;
@@ -1422,8 +888,8 @@ private:
                     chosen = resolvedWithTarget.front().first;
                     for (const auto& item : resolvedWithTarget) {
                         const QString extra = item.second
-                            ? QStringLiteral(" -> *0x%1").arg(item.second, 0, 16)
-                            : QString();
+                                                  ? QStringLiteral(" -> *0x%1").arg(item.second, 0, 16)
+                                                  : QString();
                         lines << QStringLiteral("0x%1%2").arg(item.first, 0, 16).arg(extra);
                     }
                     self->offsetEdit_->setText(QString::number(chosen, 16));
@@ -1432,19 +898,26 @@ private:
                 self->resolvedAddress_ = chosen;
                 self->forceHostStatus_->setText(
                     QStringLiteral("PID %1 | %2-bit | alvo 0x%3")
-                        .arg(pid).arg(is64 ? 64 : 32).arg(chosen, 0, 16));
+                        .arg(pid)
+                        .arg(is64 ? 64 : 32)
+                        .arg(chosen, 0, 16));
+                self->appendLog(QStringLiteral("Scan OK: hit 0x%1 | alvo 0x%2 | candidatos RIP: %3")
+                                    .arg(found, 0, 16)
+                                    .arg(chosen, 0, 16)
+                                    .arg(lines.isEmpty() ? QStringLiteral("nenhum") : lines.join(QStringLiteral(", "))));
                 QMessageBox::information(
                     self, QStringLiteral("Scan OK"),
                     QStringLiteral("Hit 0x%1\nAlvo 0x%2\n%3")
-                        .arg(found, 0, 16).arg(chosen, 0, 16)
-                        .arg(lines.isEmpty() ? QStringLiteral("(sem global RIP)") : lines.join(QLatin1Char('\n'))));
+                        .arg(found, 0, 16)
+                        .arg(chosen, 0, 16)
+                        .arg(lines.isEmpty() ? QStringLiteral("(sem global RIP)") : lines.join(QStringLiteral("\n"))));
             }, Qt::QueuedConnection);
         });
     }
 
     void startForceHost() {
         const QString proc = processNameEdit_->text().trimmed();
-        const DWORD pid = findProcessId(proc);
+        const DWORD pid = findProcessIdByName(proc);
         if (!pid) {
             forceHostButton_->setChecked(false);
             QMessageBox::warning(this, QStringLiteral("Force Host"), QStringLiteral("Processo nao encontrado."));
@@ -1477,29 +950,38 @@ private:
         const bool plus12 = usePointerPlus12_->isChecked();
         forceHostStatus_->setText(
             QStringLiteral("Ativo | PID %1 | @ 0x%2 | val %3 | %4")
-                .arg(pid).arg(target, 0, 16).arg(value)
+                .arg(pid)
+                .arg(target, 0, 16)
+                .arg(value)
                 .arg(plus12 ? QStringLiteral("ptr+12") : QStringLiteral("dvar*")));
+        appendLog(QStringLiteral("Force Host ativado em %1 @ 0x%2 (valor=%3, modo=%4)")
+                      .arg(proc)
+                      .arg(target, 0, 16)
+                      .arg(value)
+                      .arg(plus12 ? QStringLiteral("ptr+12") : QStringLiteral("dvar*")));
 
         const QString nameCopy = proc;
         const uintptr_t addrCopy = target;
         forceHostThread_ = std::thread([this, nameCopy, addrCopy, value, plus12, is64] {
             while (forceHostRunning_) {
-                const DWORD curPid = findProcessId(nameCopy);
+                const DWORD curPid = findProcessIdByName(nameCopy);
                 if (curPid) {
-                    uintptr_t ptr = 0;
-                    if (plus12) {
-                        if (readProcessPointer(curPid, addrCopy, &ptr, is64) && ptr > 0x10000) {
-                            writeProcessUInt32(curPid, ptr + 12, value);
-                        }
-                    } else if (is64) {
-                        if (readProcessPointer(curPid, addrCopy, &ptr, true) && ptr > 0x10000) {
-                            writeProcessUInt8(curPid, ptr + 0x5, 0);
-                            writeProcessUInt32(curPid, ptr + 0x10, value);
+                    HANDLE procHandle = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
+                                                    FALSE, curPid);
+                    if (procHandle) {
+                        uintptr_t ptr = 0;
+                        if (plus12) {
+                            if (readProcessPointer(curPid, addrCopy, &ptr, is64) && ptr > 0x10000)
+                                writeProcessUInt32(curPid, ptr + 12, value);
+                        } else if (is64) {
+                            if (readProcessPointer(curPid, addrCopy, &ptr, true) && ptr > 0x10000)
+                                applyDvarForceHost64(procHandle, ptr, value);
+                            else
+                                writeProcessUInt32(curPid, addrCopy, value);
                         } else {
                             writeProcessUInt32(curPid, addrCopy, value);
                         }
-                    } else {
-                        writeProcessUInt32(curPid, addrCopy, value);
+                        CloseHandle(procHandle);
                     }
                 }
                 for (int i = 0; i < 10 && forceHostRunning_; ++i)
@@ -1509,7 +991,7 @@ private:
     }
 
     void stopForceHost() {
-        forceHostRunning_ = false;
+        const bool wasRunning = forceHostRunning_.exchange(false);
         if (forceHostThread_.joinable())
             forceHostThread_.join();
         if (forceHostButton_) {
@@ -1518,6 +1000,8 @@ private:
         }
         if (forceHostStatus_)
             forceHostStatus_->setText(QStringLiteral("Inativo"));
+        if (wasRunning)
+            appendLog(QStringLiteral("Force Host desativado."));
     }
 };
 
