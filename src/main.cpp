@@ -88,6 +88,46 @@ QString sanitizeFirewallRuleName(const QString& s) {
     return v;
 }
 
+bool hasUsableIpv4(const pcap_if_t* dev) {
+    if (!dev)
+        return false;
+    for (const pcap_addr_t* a = dev->addresses; a; a = a->next) {
+        if (!a->addr || a->addr->sa_family != AF_INET)
+            continue;
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(a->addr);
+        const quint32 ipHost = qFromBigEndian<quint32>(
+            reinterpret_cast<const quint8*>(&sin->sin_addr.s_addr));
+        if (ipHost == 0)
+            continue;
+        if ((ipHost & 0xFF000000u) == 0x7F000000u)
+            continue;
+        if ((ipHost & 0xFFFF0000u) == 0xA9FE0000u)
+            continue;
+        return true;
+    }
+    return false;
+}
+
+int scoreAdapter(const pcap_if_t* dev) {
+    if (!dev)
+        return -999;
+    const QString label = (dev->description ? QString::fromLocal8Bit(dev->description)
+                                          : QString::fromLocal8Bit(dev->name)).toLower();
+    int score = hasUsableIpv4(dev) ? 100 : 0;
+    if (label.contains(QStringLiteral("ethernet")) || label.contains(QStringLiteral("wi-fi")) ||
+        label.contains(QStringLiteral("wifi")) || label.contains(QStringLiteral("802.11")) ||
+        label.contains(QStringLiteral("gbe")) || label.contains(QStringLiteral("realtek")) ||
+        label.contains(QStringLiteral("intel"))) {
+        score += 30;
+    }
+    if (label.contains(QStringLiteral("wan miniport")) || label.contains(QStringLiteral("loopback")) ||
+        label.contains(QStringLiteral("teredo")) || label.contains(QStringLiteral("isatap")) ||
+        label.contains(QStringLiteral("bluetooth"))) {
+        score -= 150;
+    }
+    return score;
+}
+
 GameKind detectGame(QString* processNameOut = nullptr) {
     if (findProcessIdByName(QStringLiteral("iw4mp.exe"))) {
         if (processNameOut)
@@ -391,12 +431,31 @@ private:
             appendLog(QStringLiteral("Erro Npcap pcap_findalldevs: %1").arg(err));
             return;
         }
+
+        int bestIdx = -1;
+        int bestScore = -9999;
         for (pcap_if_t* d = all; d; d = d->next) {
             const QString desc = d->description ? QString::fromLocal8Bit(d->description)
                                                 : QString::fromLocal8Bit(d->name);
-            adapters_->addItem(desc, QString::fromLocal8Bit(d->name));
+            const int sc = scoreAdapter(d);
+            const QString display = hasUsableIpv4(d)
+                                        ? QStringLiteral("%1 [IPv4 ativo]").arg(desc)
+                                        : desc;
+            adapters_->addItem(display, QString::fromLocal8Bit(d->name));
+            const int curIdx = adapters_->count() - 1;
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestIdx = curIdx;
+            }
         }
         pcap_freealldevs(all);
+
+        if (bestIdx >= 0) {
+            adapters_->setCurrentIndex(bestIdx);
+            appendLog(QStringLiteral("Interface selecionada automaticamente: %1 (score=%2)")
+                          .arg(adapters_->currentText())
+                          .arg(bestScore));
+        }
         status_->setText(QStringLiteral("%1 interface(s)").arg(adapters_->count()));
         appendLog(QStringLiteral("Interfaces carregadas: %1").arg(adapters_->count()));
     }
@@ -515,7 +574,7 @@ private:
         PartySnapshot snap;
         bool parsedParty = false;
 
-        if (payLen >= 32) {
+        if (payLen >= 16) {
             parsedParty = parsePartystatePayload(packet + payOff, payLen, &snap);
             if (parsedParty) {
                 for (const PartyPlayerInfo& pl : snap.players) {
@@ -524,7 +583,7 @@ private:
                     if (!pl.internalIp.isEmpty() && pl.internalIp != QLatin1String("0.0.0.0"))
                         ipToNick[pl.internalIp] = pl.name;
                 }
-            } else if (activeGame == GameKind::MW3) {
+            } else {
                 payloadNicks = scanGamertagsInPayload(packet + payOff, payLen);
             }
         }
@@ -536,7 +595,7 @@ private:
         const QString nick = ipToNick.value(remoteIp);
 
         QMetaObject::invokeMethod(self, [self, remoteIp, remotePort, outgoing, time, nick,
-                                         ipToNick, payloadNicks, parsedParty, snap] {
+                                         ipToNick, payloadNicks, parsedParty, snap, payLen] {
             if (!self)
                 return;
             if (parsedParty && self->verbosePacketLog_->isChecked()) {
@@ -545,7 +604,7 @@ private:
                                     .arg(snap.hostIp)
                                     .arg(snap.hostPort));
             }
-            self->noteNetworkNicks(payloadNicks);
+            self->noteNetworkNicks(payloadNicks, remoteIp, payLen);
             self->upsertRow(remoteIp, remotePort, outgoing, time, nick);
             if (nick.isEmpty() && ipToNick.isEmpty() && payloadNicks.size() == 1)
                 self->applyNickToIp(remoteIp, payloadNicks.first());
@@ -557,12 +616,15 @@ private:
         }, Qt::QueuedConnection);
     }
 
-    void noteNetworkNicks(const QStringList& nicks) {
+    void noteNetworkNicks(const QStringList& nicks, const QString& remoteIp, int payLen) {
         for (const QString& n : nicks) {
             if (!networkNicks_.contains(n)) {
                 networkNicks_.append(n);
                 if (verbosePacketLog_->isChecked())
-                    appendLog(QStringLiteral("Gamertag extraido do payload MW3: %1").arg(n));
+                    appendLog(QStringLiteral("Gamertag no payload (%1 bytes de %2): %3")
+                                  .arg(payLen)
+                                  .arg(remoteIp)
+                                  .arg(n));
             }
         }
     }
@@ -628,7 +690,7 @@ private:
         for (auto it = stats_.cbegin(); it != stats_.cend(); ++it)
             if (!it.value().nick.isEmpty())
                 ++nicks;
-        status_->setText(QStringLiteral("Endpoints: %1 | Nicks rede: %2 | Nicks memoria: %3 | Nicks payload MW3: %4")
+        status_->setText(QStringLiteral("Endpoints: %1 | Nicks rede: %2 | Nicks memoria: %3 | Nicks payload: %4")
                              .arg(table_->rowCount())
                              .arg(nicks)
                              .arg(memoryNicks_.size())
@@ -962,7 +1024,9 @@ private:
 
         const QString nameCopy = proc;
         const uintptr_t addrCopy = target;
-        forceHostThread_ = std::thread([this, nameCopy, addrCopy, value, plus12, is64] {
+        QPointer<MainWindow> self(this);
+        forceHostThread_ = std::thread([this, self, nameCopy, addrCopy, value, plus12, is64] {
+            bool loggedInvalidPtr = false;
             while (forceHostRunning_) {
                 const DWORD curPid = findProcessIdByName(nameCopy);
                 if (curPid) {
@@ -971,14 +1035,26 @@ private:
                     if (procHandle) {
                         uintptr_t ptr = 0;
                         if (plus12) {
-                            if (readProcessPointer(curPid, addrCopy, &ptr, is64) && ptr > 0x10000)
+                            if (readProcessPointer(curPid, addrCopy, &ptr, is64) && isRegionWritable(procHandle, ptr + 12, sizeof(value)))
                                 writeProcessUInt32(curPid, ptr + 12, value);
                         } else if (is64) {
-                            if (readProcessPointer(curPid, addrCopy, &ptr, true) && ptr > 0x10000)
-                                applyDvarForceHost64(procHandle, ptr, value);
-                            else
+                            if (readProcessPointer(curPid, addrCopy, &ptr, true) && isValidUserAddress64(ptr)) {
+                                quint32 confirmed = 0;
+                                const bool ok = applyDvarForceHost64(procHandle, ptr, value, &confirmed);
+                                if (!ok && !loggedInvalidPtr && self) {
+                                    loggedInvalidPtr = true;
+                                    QMetaObject::invokeMethod(self, [self, ptr, confirmed, value] {
+                                        if (self)
+                                            self->appendLog(QStringLiteral("Aviso Force Host: *dvar=0x%1 (lido=%2, esperado=%3)")
+                                                                .arg(ptr, 0, 16)
+                                                                .arg(confirmed)
+                                                                .arg(value));
+                                    }, Qt::QueuedConnection);
+                                }
+                            } else if (isRegionWritable(procHandle, addrCopy, sizeof(value))) {
                                 writeProcessUInt32(curPid, addrCopy, value);
-                        } else {
+                            }
+                        } else if (isRegionWritable(procHandle, addrCopy, sizeof(value))) {
                             writeProcessUInt32(curPid, addrCopy, value);
                         }
                         CloseHandle(procHandle);
