@@ -14,8 +14,13 @@ find_path(NPCAP_INCLUDE_DIR NAMES pcap.h REQUIRED)
 find_library(NPCAP_LIBRARY NAMES wpcap REQUIRED)
 find_library(PACKET_LIBRARY NAMES Packet REQUIRED)
 
+set(APP_SOURCE "src/main.cpp")
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${APP_SOURCE}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
+    set(APP_SOURCE "main.cpp")
+endif()
+
 qt_add_executable(MW-Lobby-Admin-Roni
-    src/main.cpp
+    "${APP_SOURCE}"
 )
 
 target_include_directories(MW-Lobby-Admin-Roni PRIVATE
@@ -31,5 +36,155 @@ target_link_libraries(MW-Lobby-Admin-Roni PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(MW-Lobby-Admin-Roni PRIVATE /W4 /permissive-)
+    target_compile_options(MW-Lobby-Admin-Roni PRIVATE /W4 /permissive- /EHsc)
 endif()
+```[cite: 3]
+
+---
+
+### 3. `.gitignore`
+
+```gitignore
+# Build
+build/
+build-*/
+out/
+cmake-build-*/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+
+# VS Code
+.vscode/
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# Build outputs
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.o
+*.d
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Network captures (may contain public IPs/session data)
+*.pcap
+*.pcapng
+```[cite: 2]
+
+---
+
+### 4. `.github/workflows/windows.yml`
+
+```yaml
+name: Build Windows EXE (C++ / Qt)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: ''
+          cache: true
+
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Download Npcap SDK
+        shell: pwsh
+        run: |
+          $url = "https://npcap.com/dist/npcap-sdk-1.17.zip"
+          $zip = "$env:RUNNER_TEMP\npcap-sdk.zip"
+          $dest = "$env:RUNNER_TEMP\npcap-sdk"
+          Invoke-WebRequest $url -OutFile $zip
+          Expand-Archive $zip $dest -Force
+          "NPCAP_INCLUDE_DIR=$dest\Include" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NPCAP_LIB_DIR=$dest\Lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNPCAP_INCLUDE_DIR="$env:NPCAP_INCLUDE_DIR" -DNPCAP_LIBRARY="$env:NPCAP_LIB_DIR\wpcap.lib" -DPACKET_LIBRARY="$env:NPCAP_LIB_DIR\Packet.lib"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Deploy Qt runtime
+        shell: pwsh
+        run: |
+          $exe = "build\MW-Lobby-Admin-Roni.exe"
+          if (!(Test-Path $exe)) { throw "Executável não encontrado: $exe" }
+          windeployqt --release --compiler-runtime $exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MW-Lobby-Admin-Roni-Windows-x64
+          path: |
+            build/MW-Lobby-Admin-Roni.exe
+            build/*.dll
+            build/platforms/
+            build/styles/
+```[cite: 6]
+
+---
+
+### 5. `README.md`
+
+```markdown
+# MW Lobby Admin Roni — C++ / Windows
+
+Captura UDP, identificação de nicks via `partystate` e varredura de memória/payload, bloqueio de IP via Windows Firewall (`netsh`), exportação CSV e Force Host externo com pattern scan e resolução RIP.
+
+## Principais funcionalidades e ajustes
+
+- **Detecção de jogo e filtro BPF dinâmico:** identifica `iw4mp.exe` (MW2) e `iw5mp.exe` (MW3), atualizando o estado atômico e recompilando o filtro BPF quando o jogo é detectado durante uma captura ativa.
+- **Parser `partystate` e fallback de gamertags:** lê cabeçalhos e registros com ajuste de endianness para portas, deduplicação por `SteamID` e varredura ASCII NUL-terminated no payload para variantes do MW3.
+- **Operações em segundo plano:** varredura de memória e pattern scan executam em `std::thread` com retorno na thread da interface (`QMetaObject::invokeMethod`), mantendo a janela responsiva.
+- **Compatibilidade 32-bit e 64-bit:** ajusta a leitura de ponteiros conforme a arquitetura do processo alvo (`IsWow64Process`) e restringe a resolução RIP-relative a alvos 64-bit.
+- **Firewall bidirecional e tabela ordenável:** aplica e remove regras de bloqueio para entrada (`dir=in`) e saída (`dir=out`), atualiza o status na tabela imediatamente e ordena colunas numéricas por valor.
+
+### Portas UDP monitoradas
+
+| Jogo | Portas UDP |
+|---|---|
+| MW2 (`iw4mp.exe`) | 28960–29050, 27014–27016, 30000–30150 |
+| MW3 (`iw5mp.exe`) | 3074–3200, 27014–27036, 30000–30150 |
+
+## Compilação
+
+Requer Qt 6 (`Widgets`), Npcap SDK e CMake 3.21+ em ambiente Windows. Execute o aplicativo como **Administrador** para acesso ao firewall e leitura/escrita de memória de processos quando necessário.
+```[cite: 3, 4, 6]
