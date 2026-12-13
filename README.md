@@ -1,7 +1,7 @@
-[README.md](https://github.com/user-attachments/files/36286256/README.md)
+[README.md](https://github.com/user-attachments/files/36287276/README.md)
 # MW Lobby Admin Roni — C++ / Windows
 
-Captura UDP, nicks via **partystate**, Force Host externo com **pattern scan + resolução RIP** de globais (`dvar*`), painel de diagnóstico ao vivo e suíte de testes unitários com CTest.
+Captura UDP, detecção automática da interface de rede ativa, nicks via **partystate** e fallback de payload, Force Host externo com **pattern scan + resolução RIP + validação de ponteiro/região** de globais (`dvar*`), painel de diagnóstico ao vivo e testes unitários com CTest.
 
 ## Estrutura do Repositório
 
@@ -24,10 +24,10 @@ Captura UDP, nicks via **partystate**, Force Host externo com **pattern scan + r
 
 ## Melhorias Implementadas
 
-1. **Arquitetura modular**: Separação entre lógica de protocolo/portas/padrões (`src/protocol.*`), acesso a processos/memória/RIP (`src/memory.*`), interface gráfica + log (`src/main.cpp`) e testes unitários (`tests/test_protocol.cpp`).
-2. **Parser `partystate` e portas**: Suporte a pacotes `?4`, `?8`, `?9` e fallback de leitura, deduplicação por `steamId`, conversão segura de portas big-endian via `qFromBigEndian<quint16>` e fallback de gamertags ASCII para MW3.
-3. **Force Host x64 (`dvar_t`)**: Resolução de alvos via `mov [rip+disp]` (`48 89 05` / `15` / `1D`) e escrita em `+0x5` (flags) e slots de valor (`+0x10`, `+0x18`, `+0x20`, `+0x28`, `+0x30`), além da opção `ptr+12`.
-4. **Concorrência e observabilidade**: Sincronização por `std::mutex` nas chamadas `pcap_t*`, checagem de privilégio de Administrador para regras de firewall (`netsh advfirewall`) e painel de log na interface.
+1. **Seleção automática de interface**: Pontua interfaces com IPv4 válido (não-loopback e não-APIPA) e prioriza Ethernet/Wi-Fi em vez de adaptadores virtuais ou *WAN Miniport (Network Monitor)*.
+2. **Validação de ponteiro e região no Force Host x64**: Verifica endereços canônicos de 64 bits e permissões/comprometimento da região via `VirtualQueryEx` antes de escrever em `+0x5` (flags) e slots de valor (`+0x10`, `+0x18`, `+0x20`, `+0x28`, `+0x30`), confirmando a escrita no endereço alvo.
+3. **Detecção de nicks mais resiliente**: Combina parser estruturado de `partystate` (`?4`, `?8`, `?9`) com varredura de gamertags em payloads UDP tanto para MW2 quanto para MW3, além de registrar eventos no painel de diagnóstico.
+4. **Concorrência e build**: Sincronização por `std::mutex` em `pcap_t*`, checagem de privilégio de Administrador para regras do Firewall e compilação condicional de testes no CMake.
 
 ## Build e Testes
 
