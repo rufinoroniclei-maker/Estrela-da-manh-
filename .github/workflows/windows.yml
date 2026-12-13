@@ -1,67 +1,68 @@
-name: Build Windows EXE (C++ / Qt)
+name: Build & Test Windows (x64)
 
 on:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
   pull_request:
-    branches: [main, master]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  build:
+  build-and-test:
     runs-on: windows-latest
+
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Install Qt 6
         uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_64
-          modules: ''
-          cache: true
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
 
-      - name: Configure MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Install Ninja
-        run: choco install ninja -y
-
-      - name: Download Npcap SDK
+      - name: Download & Extract Npcap SDK
         shell: pwsh
         run: |
-          $url = "https://npcap.com/dist/npcap-sdk-1.17.zip"
-          $zip = "$env:RUNNER_TEMP\npcap-sdk.zip"
-          $dest = "$env:RUNNER_TEMP\npcap-sdk"
-          Invoke-WebRequest $url -OutFile $zip
-          Expand-Archive $zip $dest -Force
-          "NPCAP_INCLUDE_DIR=$dest\Include" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "NPCAP_LIB_DIR=$dest\Lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $sdkUrl = "https://npcap.com/dist/npcap-sdk-1.13.zip"
+          $zipPath = "$env:RUNNER_TEMP\npcap-sdk.zip"
+          $extractPath = "$env:RUNNER_TEMP\npcap-sdk"
+          Invoke-WebRequest -Uri $sdkUrl -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+          echo "NPCAP_SDK_DIR=$extractPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNPCAP_INCLUDE_DIR="$env:NPCAP_INCLUDE_DIR" -DNPCAP_LIBRARY="$env:NPCAP_LIB_DIR\wpcap.lib" -DPACKET_LIBRARY="$env:NPCAP_LIB_DIR\Packet.lib"
-
-      - name: Build
-        run: cmake --build build --config Release
-
-      - name: Deploy Qt runtime
+      - name: Configure CMake
         shell: pwsh
         run: |
-          $exe = "build\MW-Lobby-Admin-Roni.exe"
-          if (!(Test-Path $exe)) { throw "Executável não encontrado: $exe" }
-          windeployqt --release --compiler-runtime $exe
+          cmake -S . -B build -G "Ninja" -Wno-deprecated `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_TESTING=ON `
+            -DNPCAP_INCLUDE_DIR="$env:NPCAP_SDK_DIR\Include" `
+            -DNPCAP_LIBRARY="$env:NPCAP_SDK_DIR\Lib\x64\wpcap.lib" `
+            -DPACKET_LIBRARY="$env:NPCAP_SDK_DIR\Lib\x64\Packet.lib"
 
-      - name: Upload artifact
+      - name: Build Project & Tests
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Unit Tests (CTest)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Release Binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\MW-Lobby-Admin-Roni.exe" -Destination "dist\"
+          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw "dist\MW-Lobby-Admin-Roni.exe"
+
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MW-Lobby-Admin-Roni-Windows-x64
-          path: |
-            build/MW-Lobby-Admin-Roni.exe
-            build/*.dll
-            build/platforms/
-            build/styles/
+          name: MW-Lobby-Admin-Roni-win64
+          path: dist/
