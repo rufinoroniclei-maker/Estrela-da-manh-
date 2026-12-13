@@ -9,17 +9,22 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Test)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.5 QUIET COMPONENTS Test)
 find_path(NPCAP_INCLUDE_DIR NAMES pcap.h REQUIRED)
 find_library(NPCAP_LIBRARY NAMES wpcap REQUIRED)
 find_library(PACKET_LIBRARY NAMES Packet REQUIRED)
 
-qt_add_executable(MW-Lobby-Admin-Roni
+set(PROJECT_SOURCES
     src/main.cpp
     src/protocol.hpp
     src/protocol.cpp
     src/memory.hpp
     src/memory.cpp
+)
+
+qt_add_executable(MW-Lobby-Admin-Roni
+    ${PROJECT_SOURCES}
 )
 
 target_include_directories(MW-Lobby-Admin-Roni PRIVATE
@@ -42,7 +47,7 @@ if(MSVC)
 endif()
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND Qt6Test_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_protocol.cpp")
     qt_add_executable(test_protocol
         tests/test_protocol.cpp
         src/protocol.hpp
