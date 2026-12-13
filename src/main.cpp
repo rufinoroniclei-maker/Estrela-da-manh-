@@ -43,6 +43,7 @@
 #include <cstring>
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 #pragma comment(lib, "psapi.lib")
 
@@ -92,10 +93,12 @@ QString quoteForNetsh(const QString& s) {
 bool isMw2Port(quint16 p) {
     return (p >= 28960 && p <= 29050) || (p >= 27014 && p <= 27016);
 }
+
 bool isMw3Port(quint16 p) {
     return (p >= 3074 && p <= 3200) || (p >= 27014 && p <= 27036) ||
            (p >= 30000 && p <= 30150);
 }
+
 bool isTargetPort(quint16 p, GameKind game) {
     if (game == GameKind::MW2)
         return isMw2Port(p) || (p >= 30000 && p <= 30150);
@@ -335,23 +338,27 @@ static bool readU32(const u_char* p, int len, int& off, quint32* out) {
     off += 4;
     return true;
 }
+
 static bool readU64(const u_char* p, int len, int& off, quint64* out) {
     if (off + 8 > len) return false;
     memcpy(out, p + off, 8);
     off += 8;
     return true;
 }
+
 static bool readU16(const u_char* p, int len, int& off, quint16* out) {
     if (off + 2 > len) return false;
     memcpy(out, p + off, 2);
     off += 2;
     return true;
 }
+
 static bool readByte(const u_char* p, int len, int& off, u_char* out) {
     if (off >= len) return false;
     *out = p[off++];
     return true;
 }
+
 static QString ipFromBytes(const u_char* b) {
     return QStringLiteral("%1.%2.%3.%4").arg(b[0]).arg(b[1]).arg(b[2]).arg(b[3]);
 }
@@ -1444,4 +1451,79 @@ private:
             return;
         }
         const bool is64 = isProcess64Bit(pid);
-        const uintptr_t manual =
+        const uintptr_t manual = parseManualOffset();
+        uintptr_t target = manual ? manual : resolvedAddress_.load();
+        if (manual)
+            resolvedAddress_.store(manual);
+
+        if (!target) {
+            forceHostButton_->setChecked(false);
+            QMessageBox::warning(this, QStringLiteral("Force Host"),
+                                 QStringLiteral("Sem endereco. Informe um offset ou rode Escanear pattern antes."));
+            return;
+        }
+        HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pid);
+        if (!h) {
+            forceHostButton_->setChecked(false);
+            QMessageBox::warning(this, QStringLiteral("Force Host"),
+                                 QStringLiteral("Sem permissao. Execute como Admin."));
+            return;
+        }
+        CloseHandle(h);
+
+        forceHostRunning_ = true;
+        forceHostButton_->setText(QStringLiteral("Desativar Force Host"));
+        const quint32 value = static_cast<quint32>(forceValueSpin_->value());
+        const bool plus12 = usePointerPlus12_->isChecked();
+        forceHostStatus_->setText(
+            QStringLiteral("Ativo | PID %1 | @ 0x%2 | val %3 | %4")
+                .arg(pid).arg(target, 0, 16).arg(value)
+                .arg(plus12 ? QStringLiteral("ptr+12") : QStringLiteral("dvar*")));
+
+        const QString nameCopy = proc;
+        const uintptr_t addrCopy = target;
+        forceHostThread_ = std::thread([this, nameCopy, addrCopy, value, plus12, is64] {
+            while (forceHostRunning_) {
+                const DWORD curPid = findProcessId(nameCopy);
+                if (curPid) {
+                    uintptr_t ptr = 0;
+                    if (plus12) {
+                        if (readProcessPointer(curPid, addrCopy, &ptr, is64) && ptr > 0x10000) {
+                            writeProcessUInt32(curPid, ptr + 12, value);
+                        }
+                    } else if (is64) {
+                        if (readProcessPointer(curPid, addrCopy, &ptr, true) && ptr > 0x10000) {
+                            writeProcessUInt8(curPid, ptr + 0x5, 0);
+                            writeProcessUInt32(curPid, ptr + 0x10, value);
+                        } else {
+                            writeProcessUInt32(curPid, addrCopy, value);
+                        }
+                    } else {
+                        writeProcessUInt32(curPid, addrCopy, value);
+                    }
+                }
+                for (int i = 0; i < 10 && forceHostRunning_; ++i)
+                    Sleep(50);
+            }
+        });
+    }
+
+    void stopForceHost() {
+        forceHostRunning_ = false;
+        if (forceHostThread_.joinable())
+            forceHostThread_.join();
+        if (forceHostButton_) {
+            forceHostButton_->setChecked(false);
+            forceHostButton_->setText(QStringLiteral("Ativar Force Host"));
+        }
+        if (forceHostStatus_)
+            forceHostStatus_->setText(QStringLiteral("Inativo"));
+    }
+};
+
+int main(int argc, char* argv[]) {
+    QApplication app(argc, argv);
+    MainWindow w;
+    w.show();
+    return app.exec();
+}
